@@ -6,7 +6,8 @@ Annual Report Financials Extractor
 For every annual-report PDF in a folder, saves two PDFs:
 
     CFS    Consolidated Balance Sheet, Statement of Profit and Loss and
-           Cash Flow Statement, followed by the "Other expenses" note
+           Cash Flow Statement, followed by the "Revenue from operations" and
+           "Other expenses" notes (banks: Schedules 13, 14 and 16)
            (the Statement of Changes in Equity is left out)
     CFSN   Notes to the Consolidated Financial Statements
 
@@ -22,6 +23,7 @@ Command line, mainly for testing:
 """
 
 import argparse
+import datetime
 import os
 import re
 import unicodedata
@@ -69,6 +71,8 @@ class Page:
     head_lines: list     # normalized lines in the heading zone
     all_lines: list      # normalized lines of the whole page
     has_text: bool
+    ctx: str = ""        # basis the surrounding pages point to (see set_context)
+    boiler: frozenset = frozenset()   # running header/footer lines of this report
 
 
 def read_pages(path):
@@ -78,18 +82,67 @@ def read_pages(path):
         page = pdf[i]
         tp = page.get_textpage()
         raw = tp.get_text_range() or ""
-        w, h = page.get_size()
         if page.get_rotation() in (90, 270):
             head_raw = raw  # rotated landscape page: "top" is unreliable
         else:
-            head_raw = tp.get_text_bounded(0, h * (1 - HEADING_ZONE), w, h) or ""
+            # The crop box, not (0, 0, width, height): some PDFs don't start at the origin
+            left, bottom, right, top = page.get_cropbox()
+            head_raw = tp.get_text_bounded(left, top - (top - bottom) * HEADING_ZONE, right, top) or ""
         split = lambda t: [norm(l) for l in re.split(r"[\r\n]+", t) if norm(l)]
         pages.append(Page(i, norm(raw), split(head_raw), split(raw),
                           len(raw.strip()) > 30))
         tp.close()
         page.close()
     pdf.close()
+    set_context(pages)
     return pages
+
+
+def set_context(pages):
+    """Two report-wide facts the page tests need.
+
+    boiler: lines printed at the top of many pages (section menus such as
+    "corporate overview / management discussion and analysis / ..."), which
+    must not be read as the start of that section.
+
+    ctx: for each page, whether the nearby auditor's report or notes are
+    consolidated or standalone. Many statements are titled just "Balance
+    Sheet"; the consolidated auditor's report before them or "Notes to the
+    consolidated financial statements" after them settles which they are.
+    """
+    count = {}
+    for p in pages:
+        for ln in set(p.head_lines[:8]):
+            count[ln] = count.get(ln, 0) + 1
+    boiler = frozenset(ln for ln, c in count.items() if c >= max(8, 0.08 * len(pages)))
+
+    audit_rx = re.compile(r"report on (the )?audit of (the )?(consolidated|standalone)")
+    audit, notes = {}, {}
+    for p in pages:
+        m = audit_rx.search(p.full[:2500])
+        if m:
+            audit[p.index] = m.group(3)
+        for ln in p.head_lines[:8]:
+            if re.search(P["notes"], ln) and len(ln.split()) <= MAX_HEADING_WORDS:
+                if "consolidated" in ln and "standalone" not in ln:
+                    notes[p.index] = "consolidated"
+                elif "standalone" in ln and "consolidated" not in ln:
+                    notes[p.index] = "standalone"
+                break
+
+    def near(found, i, back, ahead):
+        for d in range(1, max(back, ahead) + 1):
+            if d <= back and i - d in found:
+                return found[i - d]
+            if d <= ahead and i + d in found:
+                return found[i + d]
+        return ""
+
+    for p in pages:
+        p.boiler = boiler
+        prev_audit = next((audit[j] for j in range(p.index, max(-1, p.index - 16), -1) if j in audit), "")
+        next_notes = next((notes[j] for j in range(p.index + 1, min(len(pages), p.index + 9)) if j in notes), "")
+        p.ctx = prev_audit or next_notes or near(notes, p.index, 12, 0)
 
 
 # ---------------------------------------------------------- pattern matching
@@ -114,6 +167,8 @@ P = {
     "proxy": r"^(proxy form|attendance slip|route map)",
     "ifrs": r"^extract of (the )?ifrs",   # Dr Reddy's prints IFRS statements after the notes
     "glossary": r"^(glossary|abbreviations)$",
+    "pillar3": r"^basel (ii|iii) .*pillar|^pillar ?(3|iii) disclosures?",    # banks, after the notes
+    "agm_annex": r"^details of (the )?directors? seeking (re-? ?)?appointment",
 }
 # Text that only appears in an auditor's report, never on a statement page
 AUDIT_TEXT = (r"we have audited|key audit matters?|basis for opinion|in conjunction with our audit"
@@ -151,9 +206,14 @@ def page_basis(title, page):
         return "consolidated"
     if "standalone" in title:
         return "standalone"
-    # Title without the word; look at the rest of the page's heading area
+    # Title without the word; look at the rest of the page's heading area,
+    # then at the auditor's report / notes around the page
     head = " ".join(page.head_lines[:8])
-    return "consolidated" if "consolidated" in head and "standalone" not in head else "standalone"
+    if "consolidated" in head and "standalone" not in head:
+        return "consolidated"
+    if "standalone" in head and "consolidated" not in head:
+        return "standalone"
+    return page.ctx or "standalone"
 
 
 def number_share(page):
@@ -170,10 +230,15 @@ def statement_kind(page, basis):
     share = number_share(page)
     if re.search(AUDIT_TEXT, page.full) or share < 0.10:
         return None
-    for kind, pat in STATEMENT_TITLES.items():
+    # Changes in Equity last: on a page holding two statements (spreads, half-page
+    # layouts) the other one decides, so the page isn't dropped as SOCE.
+    for kind in ("bs", "pl", "cf", "soce"):
+        pat = STATEMENT_TITLES[kind]
         # A title ends its line or runs into a date / "continued"; a sentence such
         # as "the balance sheet shows the following amounts" is not a title.
-        rx = (rf"^(the )?((consolidated|standalone) )?(ind as )?{pat}"
+        # ("the balance sheet / as at ..." inside a note is a sentence, not a title:
+        # "the" only before "consolidated"/"standalone")
+        rx = (rf"^((the )?(consolidated|standalone) )?(ind as )?{pat}"
               rf"($|\s+(as|for|contd|continued|cont|and|including|of|at|on|year|period|\d))")
         hit = heading(page, rx)
         if not (hit and re.search(DATED, hit) and page_basis(hit, page) == basis
@@ -210,7 +275,7 @@ def content_kind(page):
 
 NOT_A_HEADING = r"accompanying|integral part|refer|read with|in terms of|see "
 NOTES_OPENING = (r"^((material|significant) accounting policies|(1 )?corporate information"
-                 r"|(1 )?(general information|company overview|group information|background and operations))")
+                 r"|(1 )?(the )?(general information|company overview|overview|group information|background and operations))")
 
 
 def is_notes_heading(page, basis, opening=False):
@@ -218,6 +283,8 @@ def is_notes_heading(page, basis, opening=False):
     headings ("Material accounting policies", "1 Corporate information")
     that some reports use instead of a "Notes to..." title."""
     lines = page.head_lines or page.all_lines[:15]
+    # a title broken after its first word: "notes" / "to the consolidated financial statements" (Redington)
+    lines = lines + [f"{ln} {nxt}" for ln, nxt in zip(lines, lines[1:]) if len(ln.split()) <= 2]
     other = "standalone" if basis == "consolidated" else "consolidated"
     if any(len(ln.split()) <= MAX_HEADING_WORDS and re.search(P["notes"], ln)
            and other not in ln and not re.search(NOT_A_HEADING, ln)
@@ -262,9 +329,23 @@ def find_statement_cluster(pages, basis):
     """Locate the block of primary statements (BS/PL/SOCE/CF) for a basis."""
     hits = [(p.index, statement_kind(p, basis)) for p in pages if not is_toc(p)]
     hits = [(i, k) for i, k in hits if k]
+
+    def bridgeable(a, b):
+        """Pages a+1..b-1 may sit inside the statements block: a Changes in
+        Equity running over several pages, or its "nature of reserves" page
+        (Infosys, TCS, Eternal). Notes or an auditor's report end the block."""
+        if b - a <= 3:
+            return True
+        if b - a > 9:
+            return False
+        # bank schedules between the statements mean the bank layout (find_bank_layout)
+        return not any(is_notes_heading(pages[j], basis, opening=True) or is_auditor_first_page(pages[j])
+                       or any(re.match(r"schedule \d", ln) for ln in pages[j].head_lines[:6])
+                       for j in range(a + 1, b))
+
     clusters, cur = [], []
     for i, k in hits:
-        if cur and i - cur[-1][0] > 3:
+        if cur and not bridgeable(cur[-1][0], i):
             clusters.append(cur)
             cur = []
         cur.append((i, k))
@@ -287,10 +368,74 @@ def find_statement_cluster(pages, basis):
     return best[0][0], best[-1][0]
 
 
+def find_untitled_statements(pages, basis):
+    """Last resort for statements whose titles are drawn as pictures (Wipro):
+    a short run of number-heavy pages that read as Balance Sheet, Profit and
+    Loss and Cash Flow, in that order, followed by the notes."""
+    def candidate(p):
+        return (content_kind(p) in ("bs", "pl", "cf", "soce") and number_share(p) >= 0.2
+                and not is_toc(p) and not re.search(AUDIT_TEXT, p.full)
+                and not is_notes_heading(p, basis) and page_basis("", p) == basis)
+
+    runs, cur = [], []
+    for p in pages:
+        if candidate(p):
+            if cur and p.index - cur[-1] > 2:
+                runs.append(cur)
+                cur = []
+            cur.append(p.index)
+    if cur:
+        runs.append(cur)
+    for run in runs:
+        kinds = [content_kind(pages[i]) for i in run]
+        if not (2 <= len(run) <= 16 and kinds[0] == "bs" and "pl" in kinds and "cf" in kinds
+                and kinds.index("pl") < len(kinds) - 1 - kinds[::-1].index("cf")):
+            continue
+        end = run[-1]
+        if any(is_notes_heading(pages[j], basis, opening=True) for j in range(end + 1, min(end + 4, len(pages)))):
+            return run[0], end
+    return None
+
+
+def find_bank_layout(pages, basis):
+    """Banks (SBI and other public sector banks) print Balance Sheet, its
+    schedules, Profit and Loss Account, its schedules and notes, and only then
+    the Cash Flow Statement. Returns (statement pages, schedule pages) or None."""
+    hits = [(p.index, statement_kind(p, basis)) for p in pages if not is_toc(p)]
+    hits = [(i, k) for i, k in hits if k in ("bs", "pl", "cf")]
+    for i, k in hits:
+        if k != "bs":
+            continue
+        pl = next((j for j, kk in hits if kk == "pl" and i < j <= i + 40), None)
+        cf = next((j for j, kk in hits if kk == "cf" and pl is not None and pl < j <= pl + 120), None)
+        if pl is None or cf is None:
+            continue
+        stmts = []
+        for s in (i, pl, cf):
+            stmts.append(s)
+            # a statement running onto the next page, before its schedules start
+            nxt = s + 1
+            if (nxt < len(pages) and number_share(pages[nxt]) >= 0.2
+                    and not any("schedule" in ln for ln in pages[nxt].head_lines[:6])
+                    and not is_notes_heading(pages[nxt], basis)):
+                stmts.append(nxt)
+        schedules = [j for j in range(i + 1, cf) if j not in stmts]
+        return stmts, schedules
+    return None
+
+
 def detect_financials(pages, basis, res):
     cl = find_statement_cluster(pages, basis)
     if not cl:
-        return False
+        bank = find_bank_layout(pages, basis)
+        if bank:
+            res.pages["cfs"], res.pages["cfsn"] = bank
+            add_breakup_notes(pages, res)
+            return True
+        cl = find_untitled_statements(pages, basis)
+        if not cl:
+            return False
+        res.warnings.append("statement titles not readable; found the statements by their contents")
     fs_start, last_stmt = cl
     n = len(pages)
 
@@ -318,15 +463,29 @@ def detect_financials(pages, basis, res):
             break
     if notes_start is None:
         notes_start = last_stmt + 1
+        # not into a Changes in Equity printed after the Cash Flow (Vedanta)
+        while notes_start < n - 1 and (statement_kind(pages[notes_start], basis) == "soce" or (
+                content_kind(pages[notes_start]) == "soce" and number_share(pages[notes_start]) >= 0.2)):
+            notes_start += 1
         res.warnings.append("notes heading not found; assumed notes start after last statement")
 
     # Keep Balance Sheet, P&L and Cash Flow pages; leave out Changes in Equity
+    def has_cash_flow(p):
+        return bool(re.search(r"(operating|investing|financing) activities", p.full)) and number_share(p) >= 0.12
+
     keep, prev = [], None
     for j in range(fs_start, notes_start):
         kind = statement_kind(pages[j], basis) or content_kind(pages[j]) or prev
+        # a half-page Changes in Equity with the Cash Flow beginning below it (Maruti)
+        if kind == "soce" and has_cash_flow(pages[j]):
+            kind = "cf"
         if kind != "soce":
             keep.append(j)
         prev = kind
+    # The Cash Flow can end on the page where the notes begin (two-column layouts)
+    if (notes_start < n and keep and prev == "cf" and notes_start not in keep
+            and (statement_kind(pages[notes_start], basis) == "cf" or has_cash_flow(pages[notes_start]))):
+        keep.append(notes_start)
     res.pages["cfs"] = keep
     # Two-page spreads: the notes can begin on the same page as the last statement
     notes_first = notes_start
@@ -335,18 +494,31 @@ def detect_financials(pages, basis, res):
 
     # Notes end: next page whose title clearly starts something else
     other = "standalone" if basis == "consolidated" else "consolidated"
+
+    def other_notes(p):
+        top = p.head_lines[:6] or p.all_lines[:6]
+        return any(re.search(P["notes"], ln) and other in ln and len(ln.split()) <= MAX_HEADING_WORDS
+                   for ln in top)
+
     notes_end = n - 1
     for j in range(notes_start + 1, n):
         p = pages[j]
         if is_toc(p):
             continue
-        top = p.head_lines[:6] or p.all_lines[:6]
+        # Lines printed on many pages (a section menu such as "management discussion
+        # and analysis | financial statements") don't start a section (L&T).
+        top = [ln for ln in (p.head_lines[:6] or p.all_lines[:6]) if ln not in p.boiler]
         stop = (is_auditor_first_page(p)
                 or statement_kind(p, other)
-                or any(re.search(P["notes"], ln) and other in ln and len(ln.split()) <= MAX_HEADING_WORDS
-                       for ln in top)
+                # a second set of accounts under IFRS (Wipro: running header "... under ifrs")
+                or (any("ifrs" in ln and "financial statement" in ln for ln in p.head_lines[:6])
+                    and not any("ifrs" in ln for ln in pages[notes_start].head_lines[:6]))
+                # one mislabelled header ("notes to the standalone ..." inside the
+                # consolidated notes, Amines) isn't the other section starting
+                or (other_notes(p) and (j + 1 >= n or other_notes(pages[j + 1])))
                 or any(heading_hit(top, P[k], 12) for k in
-                       ("aoc1", "notice", "proxy", "mda", "directors", "brsr", "cg", "ifrs", "glossary")))
+                       ("aoc1", "notice", "proxy", "mda", "directors", "brsr", "cg", "ifrs", "glossary",
+                        "pillar3", "agm_annex")))
         if stop:
             notes_end = j - 1
             # don't end on a blank or section-divider page (a few words of title
@@ -364,39 +536,93 @@ def detect_financials(pages, basis, res):
         if notes_end == n - 1:
             res.warnings.append("notes run to end of file; check the last pages")
     res.pages["cfsn"] = list(range(notes_first, notes_end + 1))
-
-    # The "Other expenses" note goes at the end of CFS, for building financials
-    oe = find_other_expenses(pages, res.pages["cfsn"])
-    if oe:
-        res.pages["cfs"] = keep + [j for j in oe if j not in keep]
-    else:
-        res.warnings.append("Other expenses note not found")
+    add_breakup_notes(pages, res)
     return True
 
 
+# Notes that break up P&L lines, added at the end of CFS for building financials.
+# Note titles: "Revenue from operations", "Revenue from contracts with customers" ...
+REVENUE = (r"revenue from operations?( net)?|revenue from contracts? with customers( and trade receivables)?"
+           r"|revenue from sale of (products|goods)( and services)?|income from operations|revenue")
 # "Other expenses", "Other operating expenses", "Selling and other expenses" (Dr Reddy's) ...
-OTHER_EXP = r"(selling (general )?(and )?)?other (operating )?expen(ses|diture)( net)?"
+OTHER_EXP = (r"(selling (general )?(and )?|operating and )?other (operating )?expen(ses|diture)( net)?"
+             r"|(sales |selling )?(general )?(and )?administration and other expenses")   # L&T
+# Infosys calls it just "Expenses"; tried only when no "Other expenses" note exists
+EXPENSES = r"expenses"
+# Banks: Schedule 13 Interest earned, 14 Other income, 16 Operating expenses
+BANK_REVENUE = (r"interest earned", r"other income")
+BANK_EXPENSES = r"operating expenses"
+
+
+def add_breakup_notes(pages, res):
+    """Revenue and Other expenses notes (banks: their schedules) go after the
+    statements in CFS, in the order they appear in the report."""
+    notes = res.pages.get("cfsn", [])
+    keep = res.pages.get("cfs", [])
+    bank = sorted(set(sum((find_note(pages, notes, t, schedules_only=True) for t in BANK_REVENUE), [])))
+    if bank:  # banks: Schedules 13/14 and 16
+        rev, oe = bank, find_note(pages, notes, BANK_EXPENSES, schedules_only=True)
+        if not oe:  # "Operating expenses" printed without its schedule number (HDFC Bank)
+            oe = [j for j in notes if rev[-1] <= j <= rev[-1] + 2
+                  and any(ln == BANK_EXPENSES for ln in pages[j].all_lines)][:1]
+    else:
+        rev = find_note(pages, notes, REVENUE)
+        oe = find_other_expenses(pages, notes) or find_note(pages, notes, EXPENSES)
+    if not rev:  # some reports don't number their notes (L&T, TCS): the title alone, on a table page
+        rev = find_unnumbered(pages, notes, REVENUE_PLAIN)
+        if rev:
+            res.warnings.append("Revenue note found by its title only; check it")
+    if not rev:
+        res.warnings.append("Revenue note not found")
+    if not oe:
+        oe = find_unnumbered(pages, notes, OTHER_EXP)
+        if oe:
+            res.warnings.append("Other expenses note found by its title only; check it")
+    if not oe:
+        res.warnings.append("Other expenses note not found")
+    extra = sorted(set(rev + oe) - set(keep))
+    res.pages["cfs"] = keep + extra
+
+
+REVENUE_PLAIN = r"revenue from operations|revenue from contracts? with customers"
+
+
+def find_unnumbered(pages, notes, title):
+    rx = re.compile(rf"^({title})$")
+    for j in notes:
+        if number_share(pages[j]) >= 0.12 and any(rx.match(ln) for ln in pages[j].all_lines):
+            return [j]
+    return []
 
 
 def find_other_expenses(pages, notes):
-    """Pages of the 'Other expenses' note (its numbered heading, e.g.
-    '35 Other expenses', plus any 'contd' pages that follow)."""
+    return find_note(pages, notes, OTHER_EXP)
+
+
+def find_note(pages, notes, title, schedules_only=False):
+    """Pages of one note, found by its numbered heading ('35 Other expenses',
+    '2.18 Revenue from operations', 'Schedule 16 - Operating expenses'), plus
+    any 'contd' pages that follow."""
     # note numbers: "35", "35a", and "2.21" (which norm() turns into "2 21")
-    num = r"\d{1,3}([ .]\d{1,2})?[a-z]?"
-    head_rx = re.compile(rf"^(note )?{num} {OTHER_EXP}$")
-    contd_rx = re.compile(rf"^(note )?({num} )?{OTHER_EXP} (contd|continued|cont)$")
+    num = r"\d{1,3}([ .]\d{1,2})?( ?[a-z])?"
+    unit = r"( (in )?(rs |inr )?(million|crores?|lakhs?|thousands?|billion|mn))?"
+    sched = rf"s(c)?hedule {num} ?-? ?"   # HDFC Bank prints "Shedule 16"
+    # lettered sub-notes too: "b other expenses" (TCS)
+    label = sched if schedules_only else rf"(note )?{num} |{sched}|[a-z] "
+    head_rx = re.compile(rf"^({label})({title}){unit}$")
+    contd_rx = re.compile(rf"^({label}|(note )?)({title}){unit} (contd|continued|cont)$")
     for pos, j in enumerate(notes):
         lines = pages[j].all_lines
         k = next((k for k, ln in enumerate(lines) if head_rx.search(ln)), None)
         if k is None:
             continue
-        found, title = [j], lines[k]
+        found, title_line = [j], lines[k]
         # Table cut off by the page end (no total after the heading): take the next page too
         spill = not any(ln.startswith("total") for ln in lines[k + 1:])
         for nxt in notes[pos + 1:pos + 3]:
             top = pages[nxt].all_lines[:25]
             # "... contd", or the same heading printed again at the top of the next page
-            if any(contd_rx.search(ln) or ln == title for ln in top) or spill:
+            if any(contd_rx.search(ln) or ln == title_line for ln in top) or spill:
                 found.append(nxt)
                 spill = False
             else:
@@ -418,7 +644,21 @@ def detect_company(pages):
 
 
 def detect_fy(pages, res):
-    """Year of the statements, read from headings like 'As at March 31, 2026'."""
+    """Year of the statements. Their headings show this year and last year
+    ('As at March 31, 2026 | As at March 31, 2025', sometimes the dates on a
+    line of their own), so it's the latest year on the statement pages."""
+    latest = datetime.date.today().year + 1
+    stmt_pages = [i for i in res.pages.get("cfs", [])
+                  if statement_kind(pages[i], res.basis) or content_kind(pages[i])][:6]
+    found = []
+    for i in stmt_pages:
+        lines = pages[i].head_lines[:14]
+        if any(re.search(r"as at|as on|year ended|period ended|for the year", ln) for ln in lines):
+            for ln in lines:
+                found += [int(y) for y in re.findall(r"\b((?:19|20)\d{2})\b", ln) if int(y) <= latest]
+    if found:
+        return f"FY{max(found)}"
+    # fallback: the most common year in "as at" / "year ended" headings anywhere in CFS
     years = {}
     scope = res.pages.get("cfs") or range(len(pages))
     for i in scope:
@@ -427,6 +667,11 @@ def detect_fy(pages, res):
                 for y in re.findall(r"\b((?:19|20)\d{2})\b", ln)[:1]:
                     years[y] = years.get(y, 0) + 1
     return f"FY{max(years, key=years.get)}" if years else ""
+
+
+def company_from_name(name):
+    first = re.split(r"[_\-\s.]+", os.path.splitext(name)[0])[0]
+    return first if re.fullmatch(r"[A-Za-z][A-Za-z&]{1,30}", first) and first.upper() not in ("AR", "ANNUAL") else ""
 
 
 def fy_from_name(name):
@@ -454,7 +699,9 @@ def detect(path):
         if detect_financials(pages, "standalone", res):
             res.basis = "standalone"
             res.warnings.append("no consolidated statements in this report; standalone saved instead")
-    res.company = detect_company(pages)
+    # Banks address the report to their board or the President of India, not "the
+    # members of X Limited": fall back to the file name ("SBI_AR_2026.pdf" -> SBI)
+    res.company = detect_company(pages) or company_from_name(os.path.basename(path))
     res.fy = detect_fy(pages, res) or fy_from_name(os.path.basename(path))
     for s in SECTIONS:
         if not res.pages.get(s):
