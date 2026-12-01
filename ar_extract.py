@@ -161,8 +161,10 @@ P = {
     "mda": r"^management(s)? discussion and analysis",
     "directors": r"^(boards|directors) report",
     "cg": r"^(report on )?corporate governance( report)?$",
-    "brsr": r"^business responsibility( and sustainability)? report",
-    "aoc1": r"form (no )?aoc ?- ?1|salient features of (the )?financial statements? of subsidiar",
+    "brsr": r"^business responsibility( and sustainability)? report|^section a general disclosures",
+    "aoc1": (r"form (no )?aoc ?- ?1|salient features of (the )?financial statements? of subsidiar"
+             r"|^statement pursuant to (the first proviso to )?(sub-? ?)?section 129"),   # HDFC Bank
+    "shareholders": r"^(general )?shareholder information$|^financial calendar$",
     "notice": r"^notice( of (the )?\d*\w* annual general meeting)?$|^notice is hereby given",
     "proxy": r"^(proxy form|attendance slip|route map)",
     "ifrs": r"^extract of (the )?ifrs",   # Dr Reddy's prints IFRS statements after the notes
@@ -518,7 +520,7 @@ def detect_financials(pages, basis, res):
                 or (other_notes(p) and (j + 1 >= n or other_notes(pages[j + 1])))
                 or any(heading_hit(top, P[k], 12) for k in
                        ("aoc1", "notice", "proxy", "mda", "directors", "brsr", "cg", "ifrs", "glossary",
-                        "pillar3", "agm_annex")))
+                        "pillar3", "agm_annex", "shareholders")))
         if stop:
             notes_end = j - 1
             # don't end on a blank or section-divider page (a few words of title
